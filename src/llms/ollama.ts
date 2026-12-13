@@ -179,11 +179,11 @@ export class OllamaLLM extends BaseLLM {
               done: boolean;
             };
 
-            if (parsed.response) {
+            if (parsed.response || parsed.done) {
               await callback({
-                text: parsed.response,
+                text: parsed.response ?? "",
                 isFirst,
-                isFinal: parsed.done,
+                isFinal: Boolean(parsed.done),
                 metadata: { model: this.modelName }
               });
               isFirst = false;

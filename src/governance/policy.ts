@@ -25,6 +25,7 @@ export class PolicyEngine implements PolicyProvider {
 
   async evaluate(context: GovernanceRuleContext): Promise<GovernanceDecision> {
     const matchedRuleIds: string[] = [];
+    let matchedAllow = false;
 
     for (const rule of this.rules) {
       if (!(await rule.evaluate(context))) {
@@ -39,12 +40,16 @@ export class PolicyEngine implements PolicyProvider {
           matchedRuleIds
         };
       }
+      if (rule.effect === "allow") {
+        matchedAllow = true;
+      }
     }
 
+    const allowed = matchedAllow || this.defaultAllow;
     return {
-      allowed: this.defaultAllow,
+      allowed,
       reason:
-        matchedRuleIds.length > 0
+        matchedAllow
           ? `Allowed by policy rules: ${matchedRuleIds.join(", ")}.`
           : this.defaultAllow
           ? "Allowed by default policy."

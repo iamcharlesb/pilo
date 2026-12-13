@@ -41,7 +41,7 @@ export class ThreadedMemory extends BaseMemory {
     super();
     this.maxThreads = config.maxThreads ?? 100;
     this.maxMessagesPerThread = config.maxMessagesPerThread ?? 1000;
-    this.activeThreadId = config.defaultThreadId ?? this.createThread();
+    this.activeThreadId = config.defaultThreadId ? this.createThread(config.defaultThreadId) : this.createThread();
   }
 
   /**
@@ -49,13 +49,18 @@ export class ThreadedMemory extends BaseMemory {
    */
   createThread(id?: string): string {
     const threadId = id ?? `thread-${uuidv4().slice(0, 8)}`;
+    if (this.threads.has(threadId)) {
+      return threadId;
+    }
 
-    // Evict oldest thread if at capacity
-    if (this.threads.size >= this.maxThreads && !this.threads.has(threadId)) {
-      const oldestId = this.threads.keys().next().value;
-      if (oldestId) {
-        this.threads.delete(oldestId);
-        this.threadMetadata.delete(oldestId);
+    // Evict oldest non-active thread if at capacity
+    if (this.threads.size >= this.maxThreads) {
+      for (const candidate of this.threads.keys()) {
+        if (candidate !== this.activeThreadId) {
+          this.threads.delete(candidate);
+          this.threadMetadata.delete(candidate);
+          break;
+        }
       }
     }
 
@@ -122,8 +127,12 @@ export class ThreadedMemory extends BaseMemory {
   /**
    * Load memory variables for use in chain calls.
    */
-  async loadMemoryVariables(_inputs?: ChainValues): Promise<Record<string, unknown>> {
-    const messages = await this.getActiveThreadMessages();
+  async loadMemoryVariables(inputs?: ChainValues): Promise<Record<string, unknown>> {
+    const threadId =
+      typeof inputs?.["threadId"] === "string" && inputs["threadId"].trim()
+        ? inputs["threadId"].trim()
+        : this.activeThreadId;
+    const messages = await this.getThread(threadId);
     const history = messages
       .map((msg) => {
         const prefix = msg.role === "human" ? "Human" : "AI";
@@ -133,23 +142,27 @@ export class ThreadedMemory extends BaseMemory {
 
     return {
       history,
-      threadId: this.activeThreadId,
+      threadId,
       messages
     };
   }
 
   /**
-   * Save an input/output exchange to the active thread.
+   * Save an input/output exchange to the target or active thread.
    */
   async saveContext(inputs: ChainValues, outputs: ChainValues): Promise<void> {
-    const inputKey = Object.keys(inputs)[0] ?? "input";
+    const threadId =
+      typeof inputs["threadId"] === "string" && inputs["threadId"].trim()
+        ? inputs["threadId"].trim()
+        : this.activeThreadId;
+    const inputKey = Object.keys(inputs).find((k) => k !== "threadId") ?? "input";
     const outputKey = Object.keys(outputs)[0] ?? "output";
 
-    await this.addToThread(this.activeThreadId, {
+    await this.addToThread(threadId, {
       role: "human",
       content: String(inputs[inputKey] ?? "")
     });
-    await this.addToThread(this.activeThreadId, {
+    await this.addToThread(threadId, {
       role: "ai",
       content: String(outputs[outputKey] ?? "")
     });

@@ -46,7 +46,7 @@ export class Anthropic extends BaseLLM {
         max_tokens: options?.maxTokens ?? this.maxTokens,
         temperature: options?.temperature ?? this.temperature,
         top_p: options?.topP ?? this.topP,
-        stop_sequences: options?.stop ?? this.stop.length > 0 ? this.stop : undefined,
+        stop_sequences: options?.stop ?? (this.stop.length > 0 ? this.stop : undefined),
         messages: [{ role: "user", content: prompt }]
       };
 

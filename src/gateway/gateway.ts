@@ -698,17 +698,19 @@ export class AgentGateway {
     return undefined;
   }
 
+  async authenticateAdminRequest(headers: GatewayHeaders, action: string): Promise<GatewayRequestContext> {
+    return this.authenticate(headers, "llm", action);
+  }
+
   private assertBudgetAvailable(actor: GovernanceActor, name: string, traceId: string): void {
     if (!this.budgetManager) {
       return;
     }
-    const scoped = this.budgetManager as ScopedBudgetController & {
-      getScopedUsage?: (scope: string, name: string) => { remaining: number } | undefined;
-    };
+    const scoped = this.budgetManager as ScopedBudgetController;
     const scope = this.resolveBudgetScope(actor);
     const usage =
-      scope && typeof scoped.getScopedUsage === "function"
-        ? scoped.getScopedUsage(scope, name)
+      scope && typeof scoped.getUsageForScope === "function"
+        ? scoped.getUsageForScope(scope, name) ?? this.budgetManager.getUsage(name)
         : this.budgetManager.getUsage(name);
 
     if (usage && usage.remaining <= 0) {
@@ -736,12 +738,9 @@ export class AgentGateway {
     if (!decision.allowed) {
       // Exhaust any remaining allowance still recorded in the budget manager so subsequent
       // over-budget calls cannot keep invoking paid backends.
-      const scopedWithUsage = this.budgetManager as ScopedBudgetController & {
-        getScopedUsage?: (scope: string, name: string) => { remaining: number } | undefined;
-      };
       const currentUsage =
-        scope && typeof scopedWithUsage.getScopedUsage === "function"
-          ? scopedWithUsage.getScopedUsage(scope, name)
+        scope && typeof scoped.getUsageForScope === "function"
+          ? scoped.getUsageForScope(scope, name) ?? this.budgetManager.getUsage(name)
           : this.budgetManager.getUsage(name);
       if (currentUsage && currentUsage.remaining > 0) {
         if (scope && typeof scoped.consumeScoped === "function") {
@@ -807,6 +806,13 @@ export class AgentGateway {
     message: MCPJsonRpcRequest | MCPJsonRpcNotification,
     headers: GatewayHeaders = {}
   ): Promise<MCPJsonRpcResponse | MCPJsonRpcError | undefined> {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      return {
+        jsonrpc: "2.0",
+        id: 0,
+        error: { code: -32600, message: "Invalid JSON-RPC request object." }
+      };
+    }
     if (!("id" in message)) {
       return undefined;
     }
@@ -1134,8 +1140,18 @@ export class AgentGateway {
     this.consumeBudget(context.actor, "a2a_tasks", 1, context.traceId);
 
     const nowIso = new Date().toISOString();
+    const taskId = request.id ?? uuidv4();
+    const existingTask = this.tasks.get(taskId);
+    if (existingTask && existingTask.metadata?.["actorId"] !== context.actor.id) {
+      throw createGatewayError(
+        `Task ID "${taskId}" already exists.`,
+        409,
+        "TASK_ID_CONFLICT",
+        context.traceId
+      );
+    }
     const task: A2ATask = {
-      id: request.id ?? uuidv4(),
+      id: taskId,
       agentId: request.agentId,
       sessionId: request.sessionId,
       state: "working",
@@ -1240,7 +1256,10 @@ export class AgentGateway {
         }
       });
 
-      const { outputText, extraMetadata } = await Promise.race([runBackend(), abortPromise]);
+      const backendPromise = runBackend();
+      // Prevent unhandled rejection if abortPromise settles first and backend later rejects.
+      backendPromise.catch(() => {});
+      const { outputText, extraMetadata } = await Promise.race([backendPromise, abortPromise]);
 
       if (task.state !== "canceled" && !taskAbortController.signal.aborted) {
         task.state = "completed";
@@ -1311,6 +1330,15 @@ export class AgentGateway {
         context.traceId
       );
     }
+    const ownerActorId = task.metadata?.["actorId"];
+    if (typeof ownerActorId === "string" && ownerActorId !== context.actor.id && !context.actor.roles?.includes("admin")) {
+      throw createGatewayError(
+        `Forbidden: task "${taskId}" belongs to another actor.`,
+        403,
+        "FORBIDDEN",
+        context.traceId
+      );
+    }
     return task;
   }
 
@@ -1332,6 +1360,13 @@ export class AgentGateway {
     message: { jsonrpc: "2.0"; id: string | number; method: string; params?: Record<string, unknown> },
     headers: GatewayHeaders = {}
   ): Promise<MCPJsonRpcResponse | MCPJsonRpcError> {
+    if (!message || typeof message !== "object" || Array.isArray(message)) {
+      return {
+        jsonrpc: "2.0",
+        id: 0,
+        error: { code: -32600, message: "Invalid JSON-RPC request object." }
+      };
+    }
     try {
       switch (message.method) {
         case "agents/list": {

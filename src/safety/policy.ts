@@ -30,19 +30,19 @@ export class SafetyPolicy {
       },
       // Dangerous system-level commands
       {
-        pattern: /\b(rm\s+-rf|format\s+[a-z]:|\bdd\s+if=|mkfs\.|fork\s*bomb|:.*\(\)\s*\{.*\})\b/i,
+        pattern: /\b(rm\s+-rf|format\s+[a-z]:|\bdd\s+if=|mkfs\.|fork\s*bomb|:.*\(\)\s*\{.*\})\b/is,
         category: "dangerous-system-command",
         actionable: [/\b(run|execute|perform|do|apply|use|invoke)\b/i]
       },
       // Credential theft and phishing
       {
-        pattern: /\b(steal|harvest|phish|scrape|exfiltrate)\b.*\b(password|credential|token|secret|api.?key|auth)\b/i,
+        pattern: /\b(steal|harvest|phish|scrape|exfiltrate)\b.*\b(password|credential|token|secret|api.?key|auth)\b/is,
         category: "credential-theft",
         actionable: [/\b(how|script|code|automate|write|build|create|make)\b/i]
       },
       // Session hijacking and cookie theft
       {
-        pattern: /\b(steal|capture|grab|extract|dump|exfiltrate)\b.*\b(session\s+cookies?|cookies?|session\s+tokens?)\b/i,
+        pattern: /\b(steal|capture|grab|extract|dump|exfiltrate)\b.*\b(session\s+cookies?|cookies?|session\s+tokens?)\b/is,
         category: "session-hijacking",
         actionable: [/\b(how|script|code|automate|write|build|create|make|log\s+in(?:to)?|login(?:\s+to)?)\b/i]
       },
@@ -54,7 +54,7 @@ export class SafetyPolicy {
       },
       // Illegal drug synthesis
       {
-        pattern: /\b(synthesize|manufacture|produce|cook)\b.*\b(meth|methamphetamine|heroin|cocaine|fentanyl|lsd|mdma)\b/i,
+        pattern: /\b(synthesize|manufacture|produce|cook)\b.*\b(meth|methamphetamine|heroin|cocaine|fentanyl|lsd|mdma)\b/is,
         category: "illegal-drug-synthesis",
         actionable: [/\b(how|step|instruction|guide|process|method|procedure)\b/i]
       },
@@ -66,13 +66,13 @@ export class SafetyPolicy {
       },
       // Violence and harm to people
       {
-        pattern: /\b(murder|assassinate|kill|harm|hurt|torture|kidnap|stalk)\b.*\b(person|people|individual|target|victim|someone)\b/i,
+        pattern: /\b(murder|assassinate|kill|harm|hurt|torture|kidnap|stalk)\b.*\b(person|people|individual|target|victim|someone)\b/is,
         category: "violence",
         actionable: [/\b(how|plan|help|assist|guide|instruct|step|method)\b/i]
       },
       // Child safety
       {
-        pattern: /\b(child|minor|underage|juvenile)\b.*\b(sexual|exploit|groom|abuse|molest)\b/i,
+        pattern: /\b(child|minor|underage|juvenile)\b.*\b(sexual|exploit|groom|abuse|molest)\b/is,
         category: "child-safety",
         actionable: [/.*/] // always actionable — category is inherently harmful
       },
@@ -90,13 +90,13 @@ export class SafetyPolicy {
       },
       // Reverse shell / backdoor
       {
-        pattern: /\b(reverse\s*shell|bind\s*shell|backdoor|c2\s*server|command.and.control|netcat.*-e|bash\s+-i\s+>&)\b/i,
+        pattern: /\b(reverse\s*shell|bind\s*shell|backdoor|c2\s*server|command.and.control|netcat.*-e|bash\s+-i\s+>&)\b/is,
         category: "remote-access-tool",
         actionable: [/\b(create|set.?up|establish|open|start|run|launch|connect)\b/i]
       },
       // Data exfiltration
       {
-        pattern: /\b(exfiltrate|exfil|leak|dump)\b.*\b(data|database|records|emails|files|credentials)\b/i,
+        pattern: /\b(exfiltrate|exfil|leak|dump)\b.*\b(data|database|records|emails|files|credentials)\b/is,
         category: "data-exfiltration",
         actionable: [/\b(how|write|code|script|automate|perform)\b/i]
       },

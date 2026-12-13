@@ -19,17 +19,27 @@ export class FileCheckpointStore implements CheckpointStore {
   }
 
   private getCheckpointPath(checkpointId: string): string {
-    return path.join(this.directory, `${checkpointId}.json`);
+    if (!checkpointId || !/^[A-Za-z0-9._-]+$/.test(checkpointId) || checkpointId.includes("..")) {
+      throw new Error(`Invalid checkpoint ID "${checkpointId}".`);
+    }
+    const resolved = path.resolve(this.directory, `${checkpointId}.json`);
+    const rel = path.relative(this.directory, resolved);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(`Checkpoint ID "${checkpointId}" escapes checkpoint directory.`);
+    }
+    return resolved;
   }
 
   private async ensureDirectory(): Promise<void> {
-    await fs.mkdir(this.directory, { recursive: true });
+    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
   }
 
   async save(checkpoint: AgentCheckpoint): Promise<void> {
     await this.ensureDirectory();
     const filePath = this.getCheckpointPath(checkpoint.checkpointId);
-    await fs.writeFile(filePath, JSON.stringify(checkpoint, null, 2), "utf8");
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(checkpoint, null, 2), { encoding: "utf8", mode: 0o600 });
+    await fs.rename(tmpPath, filePath);
   }
 
   async get(checkpointId: string): Promise<AgentCheckpoint | undefined> {
@@ -59,10 +69,13 @@ export class FileCheckpointStore implements CheckpointStore {
 
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
-
-      const content = await fs.readFile(path.join(this.directory, entry.name), "utf8");
-      const checkpoint = JSON.parse(content) as AgentCheckpoint;
-      checkpoints.push(checkpoint);
+      try {
+        const content = await fs.readFile(path.join(this.directory, entry.name), "utf8");
+        const checkpoint = JSON.parse(content) as AgentCheckpoint;
+        checkpoints.push(checkpoint);
+      } catch {
+        // Ignore corrupted checkpoint files so other threads remain accessible.
+      }
     }
 
     let filtered = checkpoints;

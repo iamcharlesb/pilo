@@ -278,37 +278,39 @@ export class ChatOllama extends BaseChatModel {
     tools: FunctionDefinition[],
     options?: ToolCallOptions
   ): Promise<Message> {
-    const body: Record<string, unknown> = {
-      model: this.modelName,
-      stream: false,
-      messages: this.formatMessages(messages),
-      options: this.buildOptions(options),
-      keep_alive: this.keepAlive
-    };
-
-    if (options?.toolChoice !== "none" && tools.length > 0) {
-      body["tools"] = this.formatTools(tools);
-    }
-
-    if (this.format) body["format"] = this.format;
-
-    const data = await this.postChat(body, options);
-    const assistantMessage = this.parseAssistantMessage(data.message ?? { content: "" });
-    const promptTokens = data.prompt_eval_count ?? 0;
-    const completionTokens = data.eval_count ?? 0;
-
-    return {
-      ...assistantMessage,
-      metadata: {
-        ...(assistantMessage.metadata ?? {}),
+    return this.runWithCallbacks(messages, options, async () => {
+      const body: Record<string, unknown> = {
         model: this.modelName,
-        usage: {
-          prompt_tokens: promptTokens,
-          completion_tokens: completionTokens,
-          total_tokens: promptTokens + completionTokens
-        }
+        stream: false,
+        messages: this.formatMessages(messages),
+        options: this.buildOptions(options),
+        keep_alive: this.keepAlive
+      };
+
+      if (options?.toolChoice !== "none" && tools.length > 0) {
+        body["tools"] = this.formatTools(tools);
       }
-    };
+
+      if (this.format) body["format"] = this.format;
+
+      const data = await this.postChat(body, options);
+      const assistantMessage = this.parseAssistantMessage(data.message ?? { content: "" });
+      const promptTokens = data.prompt_eval_count ?? 0;
+      const completionTokens = data.eval_count ?? 0;
+
+      return {
+        ...assistantMessage,
+        metadata: {
+          ...(assistantMessage.metadata ?? {}),
+          model: this.modelName,
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens
+          }
+        }
+      };
+    });
   }
 
   override async generateStructured<T>(
@@ -385,11 +387,11 @@ export class ChatOllama extends BaseChatModel {
               done: boolean;
             };
 
-            if (parsed.message?.content) {
+            if (parsed.message?.content || parsed.done) {
               await callback({
-                text: parsed.message.content,
+                text: parsed.message?.content ?? "",
                 isFirst,
-                isFinal: parsed.done,
+                isFinal: Boolean(parsed.done),
                 metadata: { model: this.modelName }
               });
               isFirst = false;

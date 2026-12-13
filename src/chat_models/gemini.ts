@@ -52,41 +52,92 @@ export class ChatGemini extends BaseChatModel {
     return `${this.baseUrl}/v1beta/models/${this.modelName}:${action}?key=${encodeURIComponent(this.apiKey)}`;
   }
 
-  private formatMessages(messages: Message[]): Array<{ role: "user" | "model"; parts: GeminiPart[] }> {
-    return messages.map((message) => {
+  private formatMessages(messages: Message[]): {
+    systemInstruction?: { parts: Array<{ text: string }> };
+    contents: Array<{ role: "user" | "model"; parts: GeminiPart[] }>;
+  } {
+    const systemParts: Array<{ text: string }> = [];
+    const contents: Array<{ role: "user" | "model"; parts: GeminiPart[] }> = [];
+    const toolCallIdToName = new Map<string, string>();
+
+    for (const message of messages) {
+      if (message.role === "system") {
+        if (message.content) systemParts.push({ text: message.content });
+        continue;
+      }
+
       if (message.role === "tool") {
-        return {
+        const resolvedName =
+          message.name ??
+          (message.toolCallId ? toolCallIdToName.get(message.toolCallId) : undefined) ??
+          message.toolCallId ??
+          "tool";
+        contents.push({
           role: "user",
           parts: [
             {
               functionResponse: {
-                name: message.name ?? message.toolCallId ?? "tool",
+                name: resolvedName,
                 response: {
                   output: message.content
                 }
               }
             }
           ]
-        };
+        });
+        continue;
       }
 
       if (message.role === "ai" && message.toolCalls?.length) {
-        return {
+        contents.push({
           role: "model",
-          parts: message.toolCalls.map((toolCall) => ({
-            functionCall: {
-              name: toolCall.name,
-              args: JSON.parse(toolCall.arguments || "{}") as Record<string, unknown>
+          parts: message.toolCalls.map((toolCall) => {
+            if (toolCall.id) toolCallIdToName.set(toolCall.id, toolCall.name);
+            let args: Record<string, unknown> = {};
+            try {
+              const parsed = JSON.parse(toolCall.arguments || "{}") as unknown;
+              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                args = parsed as Record<string, unknown>;
+              }
+            } catch {
+              args = { raw: toolCall.arguments };
             }
-          }))
-        };
+            return {
+              functionCall: {
+                name: toolCall.name,
+                args
+              }
+            };
+          })
+        });
+        continue;
       }
 
-      return {
+      contents.push({
         role: toGeminiRole(message.role),
         parts: [{ text: message.content }]
-      };
-    });
+      });
+    }
+
+    return {
+      ...(systemParts.length > 0 ? { systemInstruction: { parts: systemParts } } : {}),
+      contents
+    };
+  }
+
+  private normalizeUsage(usageMetadata?: {
+    promptTokenCount?: number;
+    candidatesTokenCount?: number;
+    totalTokenCount?: number;
+  }): { prompt_tokens: number; completion_tokens: number; total_tokens: number } | undefined {
+    if (!usageMetadata) return undefined;
+    const prompt = usageMetadata.promptTokenCount ?? 0;
+    const completion = usageMetadata.candidatesTokenCount ?? 0;
+    return {
+      prompt_tokens: prompt,
+      completion_tokens: completion,
+      total_tokens: usageMetadata.totalTokenCount ?? prompt + completion
+    };
   }
 
   private buildGenerationConfig(options?: RunOptions): Record<string, unknown> {
@@ -106,7 +157,8 @@ export class ChatGemini extends BaseChatModel {
     const parts = candidate.content?.parts ?? [];
     const toolCalls: ToolCall[] = parts
       .filter((part) => part.functionCall)
-      .map((part) => ({
+      .map((part, index) => ({
+        id: `gemini_call_${index}_${part.functionCall?.name ?? "tool"}`,
         type: "function",
         name: part.functionCall?.name ?? "",
         arguments: JSON.stringify(part.functionCall?.args ?? {})
@@ -126,14 +178,29 @@ export class ChatGemini extends BaseChatModel {
     const generations: LLMResult["generations"] = [];
 
     for (const messageBatch of messages) {
-      const response = await fetch(this.endpoint("generateContent"), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: this.formatMessages(messageBatch),
-          generationConfig: this.buildGenerationConfig(options)
-        })
-      });
+      const { systemInstruction, contents } = this.formatMessages(messageBatch);
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      if (options?.signal?.aborted) controller.abort();
+      const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+
+      let response: Response;
+      try {
+        response = await fetch(this.endpoint("generateContent"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(systemInstruction ? { systemInstruction } : {}),
+            contents,
+            generationConfig: this.buildGenerationConfig(options)
+          }),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+      }
 
       if (!response.ok) {
         const errorText = await response.text();
@@ -145,17 +212,22 @@ export class ChatGemini extends BaseChatModel {
           content?: { parts?: GeminiPart[] };
           finishReason?: string;
         }>;
-        usageMetadata?: Record<string, unknown>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
       };
 
       const message = this.parseCandidate(data.candidates?.[0] ?? {});
+      const usage = this.normalizeUsage(data.usageMetadata);
       generations.push([
         {
           text: message.content,
           message,
           generationInfo: {
             finishReason: data.candidates?.[0]?.finishReason,
-            usage: data.usageMetadata,
+            ...(usage ? { usage } : {}),
             model: this.modelName
           }
         }
@@ -176,11 +248,11 @@ export class ChatGemini extends BaseChatModel {
     tools: FunctionDefinition[],
     options?: ToolCallOptions
   ): Promise<Message> {
-    const response = await fetch(this.endpoint("generateContent"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: this.formatMessages(messages),
+    return this.runWithCallbacks(messages, options, async () => {
+      const { systemInstruction, contents } = this.formatMessages(messages);
+      const payload: Record<string, unknown> = {
+        ...(systemInstruction ? { systemInstruction } : {}),
+        contents,
         generationConfig: this.buildGenerationConfig(options),
         tools: [
           {
@@ -191,43 +263,68 @@ export class ChatGemini extends BaseChatModel {
             }))
           }
         ]
-      })
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      throw new Error(`Gemini tool-calling error ${response.status}: ${errorText}`);
-    }
-
-    const data = (await response.json()) as {
-      candidates?: Array<{
-        content?: { parts?: GeminiPart[] };
-      }>;
-      usageMetadata?: {
-        promptTokenCount?: number;
-        candidatesTokenCount?: number;
-        totalTokenCount?: number;
       };
-    };
 
-    const parsed = this.parseCandidate(data.candidates?.[0] ?? {});
-    const usage = data.usageMetadata
-      ? {
-          prompt_tokens: data.usageMetadata.promptTokenCount ?? 0,
-          completion_tokens: data.usageMetadata.candidatesTokenCount ?? 0,
-          total_tokens:
-            data.usageMetadata.totalTokenCount ??
-            (data.usageMetadata.promptTokenCount ?? 0) + (data.usageMetadata.candidatesTokenCount ?? 0)
+      if (options?.toolChoice !== undefined) {
+        if (options.toolChoice === "none") {
+          payload["toolConfig"] = { functionCallingConfig: { mode: "NONE" } };
+        } else if (options.toolChoice === "required") {
+          payload["toolConfig"] = { functionCallingConfig: { mode: "ANY" } };
+        } else if (options.toolChoice === "auto") {
+          payload["toolConfig"] = { functionCallingConfig: { mode: "AUTO" } };
+        } else if (typeof options.toolChoice === "object" && options.toolChoice.name) {
+          payload["toolConfig"] = {
+            functionCallingConfig: { mode: "ANY", allowedFunctionNames: [options.toolChoice.name] }
+          };
         }
-      : undefined;
-    return {
-      ...parsed,
-      metadata: {
-        ...(parsed.metadata ?? {}),
-        model: this.modelName,
-        ...(usage ? { usage } : {})
       }
-    };
+
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      if (options?.signal?.aborted) controller.abort();
+      const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+
+      let response: Response;
+      try {
+        response = await fetch(this.endpoint("generateContent"), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        throw new Error(`Gemini tool-calling error ${response.status}: ${errorText}`);
+      }
+
+      const data = (await response.json()) as {
+        candidates?: Array<{
+          content?: { parts?: GeminiPart[] };
+        }>;
+        usageMetadata?: {
+          promptTokenCount?: number;
+          candidatesTokenCount?: number;
+          totalTokenCount?: number;
+        };
+      };
+
+      const parsed = this.parseCandidate(data.candidates?.[0] ?? {});
+      const usage = this.normalizeUsage(data.usageMetadata);
+      return {
+        ...parsed,
+        metadata: {
+          ...(parsed.metadata ?? {}),
+          model: this.modelName,
+          ...(usage ? { usage } : {})
+        }
+      };
+    });
   }
 
   async generateStructured<T>(
@@ -235,18 +332,33 @@ export class ChatGemini extends BaseChatModel {
     schema: StructuredOutputSchema,
     options?: RunOptions
   ): Promise<T> {
-    const response = await fetch(this.endpoint("generateContent"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: this.formatMessages(messages),
-        generationConfig: {
-          ...this.buildGenerationConfig(options),
-          responseMimeType: "application/json",
-          responseSchema: schema.schema
-        }
-      })
-    });
+    const { systemInstruction, contents } = this.formatMessages(messages);
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    if (options?.signal?.aborted) controller.abort();
+    const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+
+    let response: Response;
+    try {
+      response = await fetch(this.endpoint("generateContent"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...(systemInstruction ? { systemInstruction } : {}),
+          contents,
+          generationConfig: {
+            ...this.buildGenerationConfig(options),
+            responseMimeType: "application/json",
+            responseSchema: schema.schema
+          }
+        }),
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeoutId);
+      options?.signal?.removeEventListener("abort", onExternalAbort);
+    }
 
     if (!response.ok) {
       const errorText = await response.text();

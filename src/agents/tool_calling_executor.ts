@@ -23,8 +23,15 @@ import type {
   Message,
   ToolCall
 } from "../schema/types";
+import type { SafetyPolicy } from "../safety/policy";
 import type { BaseTool } from "../tools/base";
 import { ToolCallingAgent } from "./tool_calling_agent";
+import {
+  checkSafetyText,
+  extractInputText,
+  SafetyGuardrailError,
+  type AgentLoopHooks
+} from "./hooks";
 
 export type ApprovalRequirement =
   | boolean
@@ -46,6 +53,8 @@ export interface ToolCallingExecutorConfig extends ExecutorOptions {
   policyEngine?: PolicyProvider;
   budgetManager?: BudgetController;
   auditLogger?: AuditLogger;
+  safetyPolicy?: SafetyPolicy;
+  hooks?: AgentLoopHooks;
 }
 
 /**
@@ -70,6 +79,8 @@ export class ToolCallingAgentExecutor {
   private policyEngine?: PolicyProvider;
   private budgetManager?: BudgetController;
   private auditLogger?: AuditLogger;
+  private safetyPolicy?: SafetyPolicy;
+  private hooks?: AgentLoopHooks;
 
   constructor(
     private agent: ToolCallingAgent,
@@ -89,6 +100,8 @@ export class ToolCallingAgentExecutor {
     this.policyEngine = options.policyEngine;
     this.budgetManager = options.budgetManager;
     this.auditLogger = options.auditLogger;
+    this.safetyPolicy = options.safetyPolicy;
+    this.hooks = options.hooks;
   }
 
   private resolveBudgetScopes(threadId: string): string[] {
@@ -127,7 +140,52 @@ export class ToolCallingAgentExecutor {
   ): Promise<ChainValues> {
     const runId = uuidv4();
     const threadId = this.resolveThreadId(inputs, runId);
-    const messages = await this.agent.buildInitialMessages(inputs);
+    let effectiveInputs: ChainValues = { ...inputs };
+
+    const inputText = extractInputText(effectiveInputs);
+    const inputSafety = checkSafetyText(this.safetyPolicy, inputText, "input");
+    if (!inputSafety.allowed) {
+      await this.auditLogger?.record({
+        id: uuidv4(),
+        timestamp: new Date().toISOString(),
+        type: "agent.guardrail.blocked",
+        status: "warning",
+        actorId: this.actor?.id,
+        resourceType: "agent",
+        resourceId: this.agent.agentType,
+        message: inputSafety.reason,
+        details: { stage: "input", threadId, flaggedPatterns: inputSafety.flaggedPatterns }
+      });
+      throw new SafetyGuardrailError(inputSafety.reason, "input", inputSafety.flaggedPatterns);
+    }
+    if (this.hooks?.beforeInput) {
+      const decision = await this.hooks.beforeInput({
+        input: inputText,
+        inputs: effectiveInputs,
+        runId,
+        threadId
+      });
+      if (decision?.allow === false) {
+        const reason = decision.reason ?? "Input blocked by beforeInput hook.";
+        await this.auditLogger?.record({
+          id: uuidv4(),
+          timestamp: new Date().toISOString(),
+          type: "agent.guardrail.blocked",
+          status: "warning",
+          actorId: this.actor?.id,
+          resourceType: "agent",
+          resourceId: this.agent.agentType,
+          message: reason,
+          details: { stage: "input", threadId }
+        });
+        throw new SafetyGuardrailError(reason, "input");
+      }
+      if (decision?.modified !== undefined) {
+        effectiveInputs = { ...effectiveInputs, input: decision.modified };
+      }
+    }
+
+    const messages = await this.agent.buildInitialMessages(effectiveInputs);
     const now = new Date().toISOString();
     const checkpoint: AgentCheckpoint = {
       checkpointId: uuidv4(),
@@ -137,7 +195,7 @@ export class ToolCallingAgentExecutor {
       status: "running",
       iteration: 0,
       maxIterations: this.maxIterations,
-      input: { ...inputs },
+      input: { ...effectiveInputs },
       messages,
       intermediateSteps: [],
       workflow: [],
@@ -401,7 +459,10 @@ export class ToolCallingAgentExecutor {
           const forced = await this.agent.next(checkpoint.messages, { toolChoice: "none", signal });
           checkpoint.iteration += 1;
           return this.finish(checkpoint, forced.content, callbacks);
-        } catch {
+        } catch (err) {
+          if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) {
+            throw err;
+          }
           // Fall through to force-stop output
         }
       }
@@ -449,28 +510,6 @@ export class ToolCallingAgentExecutor {
         return true;
       }
 
-      const governanceObservation = await this.evaluateGovernance(action, checkpoint);
-      if (governanceObservation) {
-        checkpoint.intermediateSteps.push({ action, observation: governanceObservation });
-        checkpoint.messages.push({
-          role: "tool",
-          content: governanceObservation,
-          toolCallId: toolCall.id
-        });
-        checkpoint.pendingToolCalls = checkpoint.pendingToolCalls!.slice(1);
-        checkpoint.approval = undefined;
-        this.recordWorkflowEvent(checkpoint, "tool_result", {
-          tool: action.tool,
-          allowed: false
-        });
-        await this.saveCheckpoint(checkpoint, {
-          stage: "tool_result",
-          lastTool: action.tool,
-          pendingToolCalls: checkpoint.pendingToolCalls.length
-        });
-        continue;
-      }
-
       if (checkpoint.approval?.status === "rejected") {
         const observation = this.createRejectedObservation(checkpoint.approval);
         checkpoint.intermediateSteps.push({ action, observation });
@@ -493,11 +532,129 @@ export class ToolCallingAgentExecutor {
         continue;
       }
 
+      const governanceObservation = await this.evaluateGovernance(action, checkpoint);
+      if (governanceObservation) {
+        checkpoint.intermediateSteps.push({ action, observation: governanceObservation });
+        checkpoint.messages.push({
+          role: "tool",
+          content: governanceObservation,
+          toolCallId: toolCall.id
+        });
+        checkpoint.pendingToolCalls = checkpoint.pendingToolCalls!.slice(1);
+        checkpoint.approval = undefined;
+        this.recordWorkflowEvent(checkpoint, "tool_result", {
+          tool: action.tool,
+          allowed: false
+        });
+        await this.saveCheckpoint(checkpoint, {
+          stage: "tool_result",
+          lastTool: action.tool,
+          pendingToolCalls: checkpoint.pendingToolCalls.length
+        });
+        continue;
+      }
+
+      const toolSafety = checkSafetyText(this.safetyPolicy, action.toolInput, "tool_input");
+      if (!toolSafety.allowed) {
+        const blockedObservation = `Tool "${action.tool}" blocked by safety guardrail: ${toolSafety.reason}`;
+        await this.auditLogger?.record({
+          id: uuidv4(),
+          timestamp: new Date().toISOString(),
+          type: "agent.guardrail.blocked",
+          status: "warning",
+          actorId: this.actor?.id,
+          resourceType: "tool",
+          resourceId: action.tool,
+          message: blockedObservation,
+          details: {
+            stage: "tool_input",
+            checkpointId: checkpoint.checkpointId,
+            flaggedPatterns: toolSafety.flaggedPatterns
+          }
+        });
+        checkpoint.intermediateSteps.push({ action, observation: blockedObservation });
+        checkpoint.messages.push({
+          role: "tool",
+          content: blockedObservation,
+          toolCallId: toolCall.id
+        });
+        checkpoint.pendingToolCalls = checkpoint.pendingToolCalls!.slice(1);
+        checkpoint.approval = undefined;
+        this.recordWorkflowEvent(checkpoint, "tool_result", {
+          tool: action.tool,
+          allowed: false
+        });
+        await this.saveCheckpoint(checkpoint, {
+          stage: "tool_result",
+          lastTool: action.tool,
+          pendingToolCalls: checkpoint.pendingToolCalls.length
+        });
+        continue;
+      }
+
+      if (this.hooks?.beforeToolCall) {
+        const decision = await this.hooks.beforeToolCall({
+          action,
+          runId: checkpoint.runId,
+          threadId: checkpoint.threadId,
+          iteration: checkpoint.iteration
+        });
+        if (decision?.allow === false) {
+          const blockedObservation = `Tool "${action.tool}" blocked by hook: ${decision.reason ?? "denied"}`;
+          await this.auditLogger?.record({
+            id: uuidv4(),
+            timestamp: new Date().toISOString(),
+            type: "agent.guardrail.blocked",
+            status: "warning",
+            actorId: this.actor?.id,
+            resourceType: "tool",
+            resourceId: action.tool,
+            message: blockedObservation,
+            details: { stage: "tool_input", checkpointId: checkpoint.checkpointId }
+          });
+          checkpoint.intermediateSteps.push({ action, observation: blockedObservation });
+          checkpoint.messages.push({
+            role: "tool",
+            content: blockedObservation,
+            toolCallId: toolCall.id
+          });
+          checkpoint.pendingToolCalls = checkpoint.pendingToolCalls!.slice(1);
+          checkpoint.approval = undefined;
+          this.recordWorkflowEvent(checkpoint, "tool_result", {
+            tool: action.tool,
+            allowed: false
+          });
+          await this.saveCheckpoint(checkpoint, {
+            stage: "tool_result",
+            lastTool: action.tool,
+            pendingToolCalls: checkpoint.pendingToolCalls.length
+          });
+          continue;
+        }
+        if (decision?.modified !== undefined) {
+          action.toolInput = decision.modified;
+        }
+      }
+
       for (const cb of callbacks) {
         await cb.onAgentAction?.(action, checkpoint.runId);
       }
 
-      const observation = await this.runTool(action, callbacks);
+      let observation = await this.runTool(action, callbacks);
+      if (this.hooks?.afterToolCall) {
+        const afterDecision = await this.hooks.afterToolCall({
+          action,
+          observation,
+          runId: checkpoint.runId,
+          threadId: checkpoint.threadId,
+          iteration: checkpoint.iteration
+        });
+        if (afterDecision?.allow === false) {
+          observation = `Tool "${action.tool}" output blocked by hook: ${afterDecision.reason ?? "denied"}`;
+        } else if (afterDecision?.modified !== undefined) {
+          observation = afterDecision.modified;
+        }
+      }
       checkpoint.intermediateSteps.push({ action, observation });
       checkpoint.messages.push({
         role: "tool",
@@ -569,23 +726,71 @@ export class ToolCallingAgentExecutor {
     output: string,
     callbacks: CallbackHandler[]
   ): Promise<ChainValues> {
-    await this.agent.saveContext(checkpoint.input, output);
+    let finalOutput = output;
+
+    const outputSafety = checkSafetyText(this.safetyPolicy, finalOutput, "output");
+    if (!outputSafety.allowed) {
+      await this.auditLogger?.record({
+        id: uuidv4(),
+        timestamp: new Date().toISOString(),
+        type: "agent.guardrail.blocked",
+        status: "warning",
+        actorId: this.actor?.id,
+        resourceType: "agent",
+        resourceId: this.agent.agentType,
+        message: outputSafety.reason,
+        details: {
+          stage: "output",
+          checkpointId: checkpoint.checkpointId,
+          flaggedPatterns: outputSafety.flaggedPatterns
+        }
+      });
+      throw new SafetyGuardrailError(outputSafety.reason, "output", outputSafety.flaggedPatterns);
+    }
+
+    if (this.hooks?.afterOutput) {
+      const decision = await this.hooks.afterOutput({
+        output: finalOutput,
+        runId: checkpoint.runId,
+        threadId: checkpoint.threadId
+      });
+      if (decision?.allow === false) {
+        const reason = decision.reason ?? "Output blocked by afterOutput hook.";
+        await this.auditLogger?.record({
+          id: uuidv4(),
+          timestamp: new Date().toISOString(),
+          type: "agent.guardrail.blocked",
+          status: "warning",
+          actorId: this.actor?.id,
+          resourceType: "agent",
+          resourceId: this.agent.agentType,
+          message: reason,
+          details: { stage: "output", checkpointId: checkpoint.checkpointId }
+        });
+        throw new SafetyGuardrailError(reason, "output");
+      }
+      if (decision?.modified !== undefined) {
+        finalOutput = decision.modified;
+      }
+    }
+
+    await this.agent.saveContext(checkpoint.input, finalOutput);
 
     const finish: AgentFinish = {
-      returnValues: { output },
-      log: output
+      returnValues: { output: finalOutput },
+      log: finalOutput
     };
     for (const cb of callbacks) {
       await cb.onAgentFinish?.(finish, checkpoint.runId);
     }
 
     checkpoint.status = "completed";
-    checkpoint.output = output;
+    checkpoint.output = finalOutput;
     checkpoint.error = undefined;
     checkpoint.pendingToolCalls = [];
     checkpoint.approval = undefined;
     this.recordWorkflowEvent(checkpoint, "completed", {
-      outputLength: output.length
+      outputLength: finalOutput.length
     });
     await this.auditLogger?.record({
       id: checkpoint.runId,
@@ -626,12 +831,12 @@ export class ToolCallingAgentExecutor {
 
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         const record = parsed as Record<string, unknown>;
-        if ("input" in record) {
+        const keys = Object.keys(record);
+        if ("input" in record && keys.length === 1) {
           const input = record["input"];
           return typeof input === "string" ? input : JSON.stringify(input);
         }
 
-        const keys = Object.keys(record);
         if (keys.length === 1) {
           const value = record[keys[0]];
           return typeof value === "string" ? value : JSON.stringify(value);

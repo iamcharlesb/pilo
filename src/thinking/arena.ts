@@ -94,7 +94,9 @@ export class ThinkingArena {
         controller.signal.addEventListener("abort", listener, { once: true });
       });
       try {
-        const result = await Promise.race([Promise.resolve().then(() => { check(); return work(); }), aborted]);
+        const workPromise = Promise.resolve().then(() => { check(); return work(); });
+        workPromise.catch(() => {});
+        const result = await Promise.race([workPromise, aborted]);
         check();
         return structuredClone(result);
       } finally { controller.signal.removeEventListener("abort", listener); }

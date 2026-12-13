@@ -23,13 +23,21 @@ export function redactSecrets(value: string): string {
 }
 
 /** Sanitize structured events without changing their shape or mutating live state. */
-export function redactSecretValues<T>(value: T): T {
+export function redactSecretValues<T>(value: T, seen = new WeakSet<object>()): T {
   if (typeof value === "string") return redactSecrets(value) as T;
-  if (Array.isArray(value)) return value.map(item => redactSecretValues(item)) as T;
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
-      secretName.test(key) && typeof item === "string" ? "[REDACTED]" : redactSecretValues(item)
-    ])) as T;
+  if (!value || typeof value !== "object") return value;
+  if (value instanceof Date) return new Date(value.getTime()) as T;
+  if (value instanceof Error) {
+    return {
+      name: value.name,
+      message: redactSecrets(value.message),
+      ...(value.stack ? { stack: redactSecrets(value.stack) } : {})
+    } as T;
   }
-  return value;
+  if (seen.has(value)) return "[Circular]" as T;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map(item => redactSecretValues(item, seen)) as T;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key,
+    secretName.test(key) && (typeof item === "string" || Buffer.isBuffer(item)) ? "[REDACTED]" : redactSecretValues(item, seen)
+  ])) as T;
 }

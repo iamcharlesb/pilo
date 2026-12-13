@@ -12,8 +12,20 @@ import type {
   ChainValues,
   ExecutorOptions
 } from "../schema/types";
+import type { SafetyPolicy } from "../safety/policy";
 import type { BaseTool } from "../tools/base";
 import type { BaseAgent } from "./base";
+import {
+  checkSafetyText,
+  extractInputText,
+  SafetyGuardrailError,
+  type AgentLoopHooks
+} from "./hooks";
+
+export interface AgentExecutorOptions extends ExecutorOptions {
+  safetyPolicy?: SafetyPolicy;
+  hooks?: AgentLoopHooks;
+}
 
 /**
  * AgentExecutor orchestrates an agent loop:
@@ -30,11 +42,13 @@ export class AgentExecutor {
   private earlyStoppingMethod: "force" | "generate";
   private handleParsingErrors: boolean;
   private verbose: boolean;
+  private safetyPolicy?: SafetyPolicy;
+  private hooks?: AgentLoopHooks;
 
   constructor(
     private agent: BaseAgent,
     private tools: BaseTool[],
-    private options: ExecutorOptions = {}
+    private options: AgentExecutorOptions = {}
   ) {
     this.toolMap = new Map(tools.map((t) => [t.name, t]));
     this.maxIterations = options.maxIterations ?? 15;
@@ -42,6 +56,8 @@ export class AgentExecutor {
     this.earlyStoppingMethod = options.earlyStoppingMethod ?? "force";
     this.handleParsingErrors = options.handleParsingErrors ?? true;
     this.verbose = options.verbose ?? false;
+    this.safetyPolicy = options.safetyPolicy;
+    this.hooks = options.hooks;
   }
 
   // ------------------------------------------------------------------ public
@@ -56,6 +72,29 @@ export class AgentExecutor {
   ): Promise<ChainValues> {
     const runId = uuidv4();
     const intermediateSteps: Array<[AgentAction, string]> = [];
+    let effectiveInputs: ChainValues = { ...inputs };
+
+    const inputText = extractInputText(effectiveInputs);
+    const inputSafety = checkSafetyText(this.safetyPolicy, inputText, "input");
+    if (!inputSafety.allowed) {
+      throw new SafetyGuardrailError(inputSafety.reason, "input", inputSafety.flaggedPatterns);
+    }
+    if (this.hooks?.beforeInput) {
+      const hookDecision = await this.hooks.beforeInput({
+        input: inputText,
+        inputs: effectiveInputs,
+        runId
+      });
+      if (hookDecision?.allow === false) {
+        throw new SafetyGuardrailError(
+          hookDecision.reason ?? "Input blocked by beforeInput hook.",
+          "input"
+        );
+      }
+      if (hookDecision?.modified !== undefined) {
+        effectiveInputs = { ...effectiveInputs, input: hookDecision.modified };
+      }
+    }
 
     if (this.verbose) {
       console.log(`[AgentExecutor] Starting run ${runId}`);
@@ -65,7 +104,7 @@ export class AgentExecutor {
       let stepResult: AgentAction | AgentFinish;
 
       try {
-        stepResult = await this.agent.plan(intermediateSteps, inputs);
+        stepResult = await this.agent.plan(intermediateSteps, effectiveInputs);
       } catch (planError) {
         if (this.handleParsingErrors) {
           const errMsg =
@@ -87,7 +126,7 @@ export class AgentExecutor {
 
       // ---- Agent chose to finish ----
       if (this.isAgentFinish(stepResult)) {
-        const finish = stepResult as AgentFinish;
+        const finish = await this.applyOutputGuardrails(stepResult as AgentFinish, runId);
 
         if (this.verbose) {
           console.log(`[AgentExecutor] Agent finished after ${iteration + 1} step(s).`);
@@ -105,7 +144,7 @@ export class AgentExecutor {
       }
 
       // ---- Agent chose a tool action ----
-      const action = stepResult as AgentAction;
+      const action: AgentAction = { ...(stepResult as AgentAction) };
 
       if (this.verbose) {
         console.log(
@@ -113,11 +152,50 @@ export class AgentExecutor {
         );
       }
 
+      const toolSafety = checkSafetyText(this.safetyPolicy, action.toolInput, "tool_input");
+      if (!toolSafety.allowed) {
+        intermediateSteps.push([
+          action,
+          `Tool "${action.tool}" blocked by safety guardrail: ${toolSafety.reason}`
+        ]);
+        continue;
+      }
+      if (this.hooks?.beforeToolCall) {
+        const decision = await this.hooks.beforeToolCall({
+          action,
+          runId,
+          iteration
+        });
+        if (decision?.allow === false) {
+          intermediateSteps.push([
+            action,
+            `Tool "${action.tool}" blocked by hook: ${decision.reason ?? "denied"}`
+          ]);
+          continue;
+        }
+        if (decision?.modified !== undefined) {
+          action.toolInput = decision.modified;
+        }
+      }
+
       for (const cb of callbacks) {
         await cb.onAgentAction?.(action, runId);
       }
 
-      const observation = await this.runTool(action, callbacks, runId);
+      let observation = await this.runTool(action, callbacks, runId);
+      if (this.hooks?.afterToolCall) {
+        const afterDecision = await this.hooks.afterToolCall({
+          action,
+          observation,
+          runId,
+          iteration
+        });
+        if (afterDecision?.allow === false) {
+          observation = `Tool "${action.tool}" output blocked by hook: ${afterDecision.reason ?? "denied"}`;
+        } else if (afterDecision?.modified !== undefined) {
+          observation = afterDecision.modified;
+        }
+      }
       intermediateSteps.push([action, observation]);
     }
 
@@ -130,11 +208,11 @@ export class AgentExecutor {
       // Ask the agent for a final answer based on what it has so far
       try {
         const forcedFinish = await this.agent.plan(intermediateSteps, {
-          ...inputs,
+          ...effectiveInputs,
           __force_finish__: true
         });
         if (this.isAgentFinish(forcedFinish)) {
-          const finish = forcedFinish as AgentFinish;
+          const finish = await this.applyOutputGuardrails(forcedFinish as AgentFinish, runId);
           for (const cb of callbacks) {
             await cb.onAgentFinish?.(finish, runId);
           }
@@ -179,6 +257,36 @@ export class AgentExecutor {
 
   private isAgentFinish(step: AgentAction | AgentFinish): step is AgentFinish {
     return "returnValues" in step;
+  }
+
+  private async applyOutputGuardrails(finish: AgentFinish, runId: string): Promise<AgentFinish> {
+    let output =
+      typeof finish.returnValues["output"] === "string"
+        ? finish.returnValues["output"]
+        : String(finish.returnValues["output"] ?? "");
+
+    const outputSafety = checkSafetyText(this.safetyPolicy, output, "output");
+    if (!outputSafety.allowed) {
+      throw new SafetyGuardrailError(outputSafety.reason, "output", outputSafety.flaggedPatterns);
+    }
+
+    if (this.hooks?.afterOutput) {
+      const decision = await this.hooks.afterOutput({ output, runId });
+      if (decision?.allow === false) {
+        throw new SafetyGuardrailError(
+          decision.reason ?? "Output blocked by afterOutput hook.",
+          "output"
+        );
+      }
+      if (decision?.modified !== undefined) {
+        output = decision.modified;
+      }
+    }
+
+    return {
+      ...finish,
+      returnValues: { ...finish.returnValues, output }
+    };
   }
 
   /**

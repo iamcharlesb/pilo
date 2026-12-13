@@ -1,7 +1,7 @@
 import { BaseTool, type BaseToolConfig } from "./base";
 import type { ToolResult } from "../schema/types";
-import { writeFile, mkdir } from "fs/promises";
-import { join, dirname } from "path";
+import { writeFile, mkdir, realpath } from "fs/promises";
+import { join, dirname, resolve, relative, isAbsolute, basename } from "path";
 
 function escapeXmlText(input: string) {
   return input
@@ -14,9 +14,11 @@ function escapeXmlText(input: string) {
 function sanitizeModelSvg(svg: string) {
   return svg
     .replace(/<script[\s\S]*?<\/script>/gi, "")
+    .replace(/<script\b[^>]*\/?>/gi, "")
+    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "")
+    .replace(/<(?:use|animate|animateTransform|animateMotion|set)\b[\s\S]*?(?:\/>|<\/(?:use|animate|animateTransform|animateMotion|set)>)/gi, "")
     .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "")
-    .replace(/\shref\s*=\s*("\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)/gi, "")
-    .replace(/<foreignObject[\s\S]*?<\/foreignObject>/gi, "");
+    .replace(/\s(?:xlink:)?href\s*=\s*("\s*(?:javascript|data):[^"]*"|'\s*(?:javascript|data):[^']*'|(?:javascript|data):[^\s>]+)/gi, "");
 }
 
 function tryExtractRawSvg(body: string): string | null {
@@ -218,6 +220,7 @@ export class DocumentTool extends BaseTool {
   }
 
   private generateHtml(title: string, content: string): string {
+    const escapedTitle = escapeXmlText(title);
     const escapedContent = content
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
@@ -229,7 +232,7 @@ export class DocumentTool extends BaseTool {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
+  <title>${escapedTitle}</title>
   <style>
     body { font-family: system-ui, sans-serif; max-width: 800px; margin: 0 auto; padding: 2rem; line-height: 1.6; }
     h1 { border-bottom: 2px solid #333; padding-bottom: 0.5rem; }
@@ -237,7 +240,7 @@ export class DocumentTool extends BaseTool {
   </style>
 </head>
 <body>
-  <h1>${title}</h1>
+  <h1>${escapedTitle}</h1>
   <div class="content">${escapedContent}</div>
 </body>
 </html>`;
@@ -285,10 +288,16 @@ export class DocumentTool extends BaseTool {
           null,
           2
         );
-      case "csv":
+      case "csv": {
         // Treat each line of content as a CSV row
-        const rows = content.split("\n").map((line) => `"${line.replace(/"/g, '""')}"`);
-        return `"title","content"\n${rows.map((r) => `"${title}",${r}`).join("\n")}`;
+        const safeCell = (v: string) => {
+          const neutralized = /^[=+\-@\t\r]/.test(v) ? `'${v}` : v;
+          return `"${neutralized.replace(/"/g, '""')}"`;
+        };
+        const safeTitle = safeCell(title);
+        const rows = content.split("\n").map((line) => safeCell(line));
+        return `"title","content"\n${rows.map((r) => `${safeTitle},${r}`).join("\n")}`;
+      }
       case "svg":
         return this.generateSvg(title, content);
       case "txt":
@@ -419,30 +428,59 @@ export class DocumentTool extends BaseTool {
     const title = parsed.title ?? "Untitled Document";
     const content = parsed.content ?? "";
     const format = parsed.format ?? this.defaultFormat;
-    const filename = parsed.filename ?? `${this.sanitizeFilename(title)}.${format}`;
-
-    const fullPath = join(this.outputDir, filename);
+    const rawFilename = parsed.filename ?? `${this.sanitizeFilename(title)}.${format}`;
+    if (
+      !rawFilename ||
+      isAbsolute(rawFilename) ||
+      rawFilename.includes("\0") ||
+      rawFilename.split(/[\\/]/).some((segment) => segment === "..")
+    ) {
+      return {
+        output: "Error: filename must stay inside the configured output directory.",
+        error: "Path traversal denied"
+      };
+    }
+    const baseOutputDir = resolve(this.outputDir);
+    const fullPath = resolve(baseOutputDir, rawFilename);
+    const rel = relative(baseOutputDir, fullPath);
+    if (rel === "" || rel.startsWith("..") || isAbsolute(rel) || basename(fullPath) === "") {
+      return {
+        output: "Error: filename must stay inside the configured output directory.",
+        error: "Path traversal denied"
+      };
+    }
 
     try {
-      // Ensure output directory exists
+      // Ensure output directory exists and verify canonical containment (no symlink escape)
+      await mkdir(baseOutputDir, { recursive: true });
+      const canonicalRoot = await realpath(baseOutputDir);
       await mkdir(dirname(fullPath), { recursive: true });
+      const canonicalParent = await realpath(dirname(fullPath));
+      const parentRel = relative(canonicalRoot, canonicalParent);
+      if (parentRel.startsWith("..") || isAbsolute(parentRel)) {
+        return {
+          output: "Error: resolved output path escapes the configured output directory.",
+          error: "Path traversal denied"
+        };
+      }
+      const safeFullPath = join(canonicalParent, basename(fullPath));
 
       if (format === "docx") {
-        await this.writeDocx(fullPath, title, content);
+        await this.writeDocx(safeFullPath, title, content);
       } else if (format === "pptx") {
-        await this.writePptx(fullPath, title, content);
+        await this.writePptx(safeFullPath, title, content);
       } else if (format === "pdf") {
-        await this.writePdf(fullPath, title, content);
+        await this.writePdf(safeFullPath, title, content);
       } else {
         const formattedContent = this.formatContent(format, title, content, parsed.metadata);
-        await writeFile(fullPath, formattedContent, "utf8");
+        await writeFile(safeFullPath, formattedContent, "utf8");
       }
 
       const size = Buffer.byteLength(content, "utf8");
 
       return {
-        output: `Document saved successfully: ${fullPath}\n\nFormat: ${format}\nTitle: ${title}`,
-        metadata: { path: fullPath, format, title, size }
+        output: `Document saved successfully: ${safeFullPath}\n\nFormat: ${format}\nTitle: ${title}`,
+        metadata: { path: safeFullPath, format, title, size }
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

@@ -26,7 +26,7 @@ export class HeuristicRouter {
       patterns: [
         /\b(ssh|sftp|scp)\b/i,
         /\bconnect\s+to\b/i,
-        /\b[\w.-]+@[\w.-]+\b/,                        // user@host pattern
+        /\b(?:ssh|scp|sftp)\s+[\w.-]+@[\w.-]+\b/i,     // explicit ssh/scp/sftp user@host pattern
         /\b(remote\s+server|remote\s+host|login\s+to\s+server)\b/i,
         /\b(run\s+on\s+server|execute\s+on\s+server|deploy\s+to\s+server)\b/i,
         /\b(hostname|port\s+22)\b/i

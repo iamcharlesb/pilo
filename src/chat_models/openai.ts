@@ -302,79 +302,81 @@ export class ChatOpenAI extends BaseChatModel {
     tools: FunctionDefinition[],
     options?: ToolCallOptions
   ): Promise<Message> {
-    const body: Record<string, unknown> = {
-      model: this.modelName,
-      max_tokens: options?.maxTokens ?? this.maxTokens,
-      temperature: options?.temperature ?? this.temperature,
-      top_p: options?.topP ?? this.topP,
-      frequency_penalty: this.frequencyPenalty,
-      presence_penalty: this.presencePenalty,
-      stop: options?.stop ?? (this.stop.length > 0 ? this.stop : undefined),
-      messages: this.formatMessages(messages),
-      tools: this.formatTools(tools)
-    };
+    return this.runWithCallbacks(messages, options, async () => {
+      const body: Record<string, unknown> = {
+        model: this.modelName,
+        max_tokens: options?.maxTokens ?? this.maxTokens,
+        temperature: options?.temperature ?? this.temperature,
+        top_p: options?.topP ?? this.topP,
+        frequency_penalty: this.frequencyPenalty,
+        presence_penalty: this.presencePenalty,
+        stop: options?.stop ?? (this.stop.length > 0 ? this.stop : undefined),
+        messages: this.formatMessages(messages),
+        tools: this.formatTools(tools)
+      };
 
-    const toolChoice = this.mapToolChoice(options?.toolChoice);
-    if (toolChoice !== undefined) {
-      body["tool_choice"] = toolChoice;
-    }
-    if (options?.parallelToolCalls !== undefined) {
-      body["parallel_tool_calls"] = options.parallelToolCalls;
-    }
-
-    const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    if (options?.signal?.aborted) controller.abort();
-    const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
-
-    let response: Response;
-    try {
-      response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
-        method: "POST",
-        headers: this.buildHeaders(),
-        body: JSON.stringify(body),
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timeoutId);
-      options?.signal?.removeEventListener("abort", onExternalAbort);
-    }
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`OpenAI tool-calling error ${response.status}: ${errorBody}`);
-    }
-
-    const data = (await response.json()) as {
-      model?: string;
-      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
-      choices: Array<{
-        message: {
-          role: string;
-          content: string | null;
-          refusal?: string | null;
-          tool_calls?: Array<{
-            id?: string;
-            type?: string;
-            function?: { name?: string; arguments?: string };
-          }>;
-        };
-      }>;
-    };
-
-    const parsed = this.parseAssistantMessage(data.choices[0]?.message ?? {
-      role: "assistant",
-      content: ""
-    });
-    return {
-      ...parsed,
-      metadata: {
-        ...(parsed.metadata ?? {}),
-        model: data.model ?? this.modelName,
-        ...(data.usage ? { usage: data.usage } : {})
+      const toolChoice = this.mapToolChoice(options?.toolChoice);
+      if (toolChoice !== undefined) {
+        body["tool_choice"] = toolChoice;
       }
-    };
+      if (options?.parallelToolCalls !== undefined) {
+        body["parallel_tool_calls"] = options.parallelToolCalls;
+      }
+
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      if (options?.signal?.aborted) controller.abort();
+      const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+
+      let response: Response;
+      try {
+        response = await fetch(`${this.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: this.buildHeaders(),
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+      }
+
+      if (!response.ok) {
+        const errorBody = await response.text();
+        throw new Error(`OpenAI tool-calling error ${response.status}: ${errorBody}`);
+      }
+
+      const data = (await response.json()) as {
+        model?: string;
+        usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+        choices: Array<{
+          message: {
+            role: string;
+            content: string | null;
+            refusal?: string | null;
+            tool_calls?: Array<{
+              id?: string;
+              type?: string;
+              function?: { name?: string; arguments?: string };
+            }>;
+          };
+        }>;
+      };
+
+      const parsed = this.parseAssistantMessage(data.choices[0]?.message ?? {
+        role: "assistant",
+        content: ""
+      });
+      return {
+        ...parsed,
+        metadata: {
+          ...(parsed.metadata ?? {}),
+          model: data.model ?? this.modelName,
+          ...(data.usage ? { usage: data.usage } : {})
+        }
+      };
+    });
   }
 
   async generateStructured<T>(

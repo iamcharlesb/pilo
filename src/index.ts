@@ -57,6 +57,9 @@ export * from "./thinking";
 // Checkpoints
 export * from "./checkpoints";
 
+// Durable Storage (SQLite, tenant-isolated)
+export * from "./storage";
+
 // Governance
 export * from "./governance";
 

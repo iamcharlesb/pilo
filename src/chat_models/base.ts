@@ -58,6 +58,52 @@ export abstract class BaseChatModel {
    */
   abstract generate(messages: Message[][], options?: RunOptions): Promise<LLMResult>;
 
+  protected async runWithCallbacks(
+    messages: Message[],
+    options: RunOptions | undefined,
+    execute: () => Promise<Message>
+  ): Promise<Message> {
+    const runId = uuidv4();
+    const mergedCallbacks = [...this.callbacks, ...(options?.callbacks ?? [])];
+    const promptStrings = messages.map((m) => `${m.role}: ${m.content}`);
+
+    for (const cb of mergedCallbacks) {
+      await cb.onLLMStart?.(this._modelType(), promptStrings, runId);
+    }
+
+    try {
+      const message = await execute();
+      const usage = message.metadata?.["usage"];
+      const model = typeof message.metadata?.["model"] === "string" ? message.metadata["model"] : this.modelName;
+      const result: LLMResult = {
+        generations: [[{
+          text: message.content,
+          message,
+          generationInfo: {
+            model,
+            ...(usage ? { usage } : {})
+          }
+        }]],
+        llmOutput: {
+          model,
+          ...(usage ? { usage } : {})
+        }
+      };
+
+      for (const cb of mergedCallbacks) {
+        await cb.onLLMEnd?.(result, runId);
+      }
+
+      return message;
+    } catch (error) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      for (const cb of mergedCallbacks) {
+        await cb.onLLMError?.(err, runId);
+      }
+      throw err;
+    }
+  }
+
   /**
    * Call the model with a single conversation, return the AI reply message.
    */

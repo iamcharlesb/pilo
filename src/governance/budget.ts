@@ -32,6 +32,15 @@ export class BudgetManager implements BudgetController {
   }
 
   consume(name: string, amount = 1): BudgetDecision {
+    if (!Number.isFinite(amount) || amount < 0) {
+      const current = this.usage.get(name) ?? 0;
+      const max = this.limits.get(name) ?? Number.POSITIVE_INFINITY;
+      return {
+        allowed: false,
+        usage: { name, used: current, max, remaining: Number.isFinite(max) ? Math.max(0, max - current) : Number.POSITIVE_INFINITY },
+        reason: `Invalid budget consumption amount for "${name}": ${String(amount)}.`
+      };
+    }
     const max = this.limits.get(name);
     if (max === undefined) {
       const usage: BudgetUsage = {
@@ -132,6 +141,22 @@ export class ScopedBudgetManager implements ScopedBudgetController {
 
   consumeScoped(scope: string, name: string, amount = 1): BudgetDecision {
     const key = this.key(scope, name);
+    if (!Number.isFinite(amount) || amount < 0) {
+      const current = this.scopedUsage.get(key) ?? 0;
+      const max = this.scopedLimits.get(key) ?? Number.POSITIVE_INFINITY;
+      const usage: ScopedBudgetUsage = {
+        scope,
+        name,
+        used: current,
+        max,
+        remaining: Number.isFinite(max) ? Math.max(0, max - current) : Number.POSITIVE_INFINITY
+      };
+      return {
+        allowed: false,
+        usage,
+        reason: `Invalid budget consumption amount for "${name}" in scope "${scope}": ${String(amount)}.`
+      };
+    }
     const max = this.scopedLimits.get(key);
     if (max === undefined) {
       const usage: ScopedBudgetUsage = {

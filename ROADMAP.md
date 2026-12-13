@@ -18,34 +18,11 @@ Pure Node.js / TypeScript agent runtime, Agent Gateway, and specialist bot frame
 
 ## Phase 1 — Close OpenAI Agents SDK parity gaps
 
-- [ ] **Multi-agent handoffs** — first-class `Agent` + `handoff()` / specialist routing.
-      **Confirmed gap** — `src/agents/planner.ts` only tags plan steps with an
-      `owner: "planner" | "specialist" | "executor" | "verifier"` string label. There's no
-      `Agent` object, no `handoff()` primitive, and no runtime that actually routes
-      execution to a different agent/model/tool-set based on that label.
-- [ ] **Sessions / durable memory** — Postgres/Redis backends.
-      **Confirmed** — `src/memory/*` (buffer/summary/thread/window) and
-      `src/checkpoints/{file,memory}.ts` are the only implementations; checkpoints
-      default to `.fireworks-plus-plus/checkpoints/` on local disk. No DB-backed store exists.
-- [ ] **Guardrails as agent-loop-native hooks.**
-      **Partially exists, not wired in** — `src/safety/policy.ts` (`SafetyPolicy`) is a real
-      regex-based input/output filter, but nothing in `src/agents/executor.ts` or
-      `tool_calling_executor.ts` calls it. Today it's a class you can invoke by hand, not a
-      guardrail the agent loop enforces. The work here is wiring, not building from scratch.
-- [ ] **Hosted-quality tracing** — OpenTelemetry export + one dashboard path
-      (Langfuse/Datadog/your management server).
-      **Partially exists** — `src/callbacks/tracing.ts` (`TracingCallbackHandler`) already
-      builds full in-memory run trees (LLM/chain/tool spans, timings, token counts, agent
-      actions). What's missing is only the *export*: there is no OTel exporter and no
-      dashboard sink — it's in-process only and disappears when the process exits.
-- [ ] **Streaming events API** — tool start/end, handoff, approval, token deltas as a
-      stable event stream for UIs.
-      **Partially exists** — `src/callbacks/base.ts` already defines `onLLMNewToken`,
-      `onToolStart/End`, `onAgentAction/Finish` as real lifecycle hooks (see
-      `StreamingCallbackHandler`, `TracingCallbackHandler`). The actual gaps: (1) these are
-      callback classes you construct and pass in, not a subscribable event stream a UI can
-      attach to over the wire; (2) there's no `onHandoff` or `onApproval` event, because
-      neither handoffs nor approval gates exist yet (see above and Phase 4).
+- [x] **Multi-agent handoffs** — first-class `HandoffCoordinator` + specialist routing (`src/agents/handoff.ts`) with bounded depth, cycle detection, allowlisted targets, and audit trails.
+- [x] **Sessions / durable memory (SQLite)** — `SqliteCheckpointStore`, `SqliteWorkflowCheckpointStore`, and `SqliteAuditLogger` (`src/storage/sqlite.ts`) backed by Node's built-in `node:sqlite` (WAL mode) with strict `tenantId` isolation. External Postgres/Redis adapters remain optional future work.
+- [x] **Guardrails & lifecycle hooks as agent-loop-native primitives** — `SafetyPolicy` + `AgentLoopHooks` (`beforeInput`, `beforeToolCall`, `afterToolCall`, `afterOutput`) wired directly into `ToolCallingAgentExecutor` and `AgentExecutor`, plus OS-enforced `SandboxedCommandRunner` (`src/safety/sandbox.ts`, macOS Seatbelt + Linux `bwrap`).
+- [x] **Hosted-quality tracing (OTLP/HTTP export)** — zero-dependency `OtlpHttpTraceExporter` and `TracingCallbackHandler.exportOtlp()` (`src/callbacks/otel.ts`) exporting standard OTLP/HTTP JSON spans to Collector/Langfuse/Datadog/Grafana Tempo.
+- [x] **Streaming events API** — `AgentEventStream` (`src/callbacks/event_stream.ts`) providing both `.subscribe()` and `AsyncIterable<AgentStreamEvent>` with secret redaction.
 - [ ] **Structured outputs parity across providers.**
       **Mostly done** — `src/chat_models/anthropic.ts`, `openai.ts`, `gemini.ts`, and
       `ollama.ts` all implement real structured-output paths (Anthropic via forced tool
@@ -69,14 +46,8 @@ Pure Node.js / TypeScript agent runtime, Agent Gateway, and specialist bot frame
         outputs, `OllamaLLM` usage/discovery, `gateway.registerOllamaLLM()`,
         `gateway.registerOllamaAgent()` (with optional gateway MCP tool mounting), and
         declarative `createGatewayFromConfig()`.
-      - *Remaining gateway follow-ups*: OpenTelemetry metrics/trace exporter and
-        streaming SSE pass-through on `/v1/chat/completions`.
-- [ ] **Eval harness** — golden datasets per product agent (builder, SDR, retention)
-      runnable in CI.
-      **Partially exists** — `src/evaluations/{base,runner,string_evaluators}.ts` already
-      provide a generic `runEvaluation()` + `BaseEvaluator` harness. What's missing is (1)
-      wiring any of it into CI (which doesn't exist yet — Phase 0), and (2) the actual
-      golden datasets, which are necessarily product-specific and live outside this repo.
+      - *Remaining gateway follow-ups*: streaming SSE pass-through on `/v1/chat/completions`.
+- [x] **Measured eval harness** — `runEvaluationSuite()` (`src/evaluations/suite.ts`) with per-case error isolation, latency percentiles (`p50`/`p95`), and CI quality-gate thresholds (`minPassRate`, `minAverageScore`, `maxP95DurationMs`), exercised in `npm test` / CI. Product-specific golden datasets live in each downstream app.
 
 ## Phase 2 — Product adapters (this is the real "one to all")
 

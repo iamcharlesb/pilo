@@ -31,6 +31,9 @@ export class HS256Authenticator implements Authenticator {
   private teamClaim: string;
 
   constructor(config: HS256AuthenticatorConfig) {
+    if (!config.secret || typeof config.secret !== "string") {
+      throw new Error("HS256Authenticator requires a non-empty secret.");
+    }
     this.secret = config.secret;
     this.issuer = config.issuer;
     this.audience = config.audience;
@@ -52,7 +55,15 @@ export class HS256Authenticator implements Authenticator {
   async authenticate(
     headers: Record<string, string | string[] | undefined>
   ): Promise<AuthSession | undefined> {
-    const authorization = headers["authorization"];
+    let authorization = headers["authorization"];
+    if (authorization === undefined) {
+      for (const [key, val] of Object.entries(headers)) {
+        if (key.toLowerCase() === "authorization") {
+          authorization = val;
+          break;
+        }
+      }
+    }
     const value = Array.isArray(authorization) ? authorization[0] : authorization;
     if (!value || !value.startsWith("Bearer ")) {
       return undefined;
@@ -65,16 +76,48 @@ export class HS256Authenticator implements Authenticator {
     }
 
     const [headerSegment, payloadSegment, signatureSegment] = parts;
-    const expectedSignature = crypto
-      .createHmac("sha256", this.secret)
-      .update(`${headerSegment}.${payloadSegment}`)
-      .digest();
+    let header: Record<string, unknown>;
+    try {
+      header = JSON.parse(base64UrlDecode(headerSegment)) as Record<string, unknown>;
+    } catch {
+      throw new Error("Malformed bearer token header.");
+    }
+    if (!header || typeof header !== "object" || header["alg"] !== "HS256") {
+      throw new Error("Unsupported bearer token algorithm.");
+    }
 
-    if (base64UrlEncode(expectedSignature) !== signatureSegment) {
+    const expectedSignature = Buffer.from(
+      base64UrlEncode(
+        crypto
+          .createHmac("sha256", this.secret)
+          .update(`${headerSegment}.${payloadSegment}`)
+          .digest()
+      ),
+      "utf8"
+    );
+    const actualSignature = Buffer.from(signatureSegment, "utf8");
+
+    if (
+      expectedSignature.length !== actualSignature.length ||
+      !crypto.timingSafeEqual(expectedSignature, actualSignature)
+    ) {
       throw new Error("Bearer token signature verification failed.");
     }
 
-    const claims = JSON.parse(base64UrlDecode(payloadSegment)) as AuthClaims;
+    let claims: AuthClaims;
+    try {
+      const parsed = JSON.parse(base64UrlDecode(payloadSegment)) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("Malformed bearer token payload.");
+      }
+      claims = parsed as AuthClaims;
+    } catch {
+      throw new Error("Malformed bearer token payload.");
+    }
+
+    if (typeof claims.sub !== "string" || !claims.sub.trim()) {
+      throw new Error("Bearer token is missing a valid subject claim.");
+    }
 
     if (this.issuer && claims.iss !== this.issuer) {
       throw new Error(`Unexpected token issuer "${claims.iss ?? "unknown"}".`);
@@ -87,8 +130,17 @@ export class HS256Authenticator implements Authenticator {
       }
     }
 
-    if (claims.exp && claims.exp * 1000 < Date.now()) {
-      throw new Error("Bearer token has expired.");
+    if (claims.exp !== undefined) {
+      if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp) || claims.exp * 1000 <= Date.now()) {
+        throw new Error("Bearer token has expired.");
+      }
+    }
+
+    if (claims["nbf"] !== undefined) {
+      const nbf = claims["nbf"];
+      if (typeof nbf !== "number" || !Number.isFinite(nbf) || nbf * 1000 > Date.now()) {
+        throw new Error("Bearer token is not yet valid.");
+      }
     }
 
     const roles = Array.isArray(claims[this.roleClaim]) ? (claims[this.roleClaim] as string[]) : claims.roles ?? [];

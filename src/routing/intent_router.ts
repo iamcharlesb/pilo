@@ -111,15 +111,20 @@ export class IntentRouter {
     const responsePromise = this.llm!.predict([
       { role: "human", content: prompt }
     ]);
+    responsePromise.catch(() => {});
 
     // Wrap in a timeout so a slow LLM doesn't block forever
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("LLM intent classification timed out")), this.timeout)
-    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("LLM intent classification timed out")), this.timeout);
+    });
 
-    const raw = await Promise.race([responsePromise, timeoutPromise]);
-
-    return this.parseLLMResponse(raw);
+    try {
+      const raw = await Promise.race([responsePromise, timeoutPromise]);
+      return this.parseLLMResponse(raw);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   private parseLLMResponse(raw: string): RouteDecision {

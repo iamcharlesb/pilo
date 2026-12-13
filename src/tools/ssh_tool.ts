@@ -18,6 +18,10 @@ export interface SSHToolConfig extends BaseToolConfig {
   connection?: SSHConnectionConfig;
   timeout?: number;
   maxOutputLength?: number;
+  /** Allow JSON input to override a configured connection (default: false when connection is pinned). */
+  allowConnectionOverride?: boolean;
+  /** OpenSSH StrictHostKeyChecking policy (default: "yes"). */
+  strictHostKeyChecking?: "yes" | "accept-new" | "no";
 }
 
 /**
@@ -44,12 +48,34 @@ export class SSHTool extends BaseTool {
   private connection?: SSHConnectionConfig;
   private timeout: number;
   private maxOutputLength: number;
+  private allowConnectionOverride: boolean;
+  private strictHostKeyChecking: "yes" | "accept-new" | "no";
 
   constructor(config: SSHToolConfig = {}) {
     super(config);
     this.connection = config.connection;
     this.timeout = config.timeout ?? 30_000;
     this.maxOutputLength = config.maxOutputLength ?? 8_000;
+    this.allowConnectionOverride = config.allowConnectionOverride ?? !config.connection;
+    this.strictHostKeyChecking = config.strictHostKeyChecking ?? "yes";
+  }
+
+  private validateTarget(host: string, username: string, port: number, privateKeyPath?: string): string | null {
+    if (!host || host.startsWith("-") || !/^[A-Za-z0-9][A-Za-z0-9.:-]*$/.test(host)) {
+      return "Invalid SSH host.";
+    }
+    if (!username || username.startsWith("-") || !/^[A-Za-z_][A-Za-z0-9._-]*$/.test(username)) {
+      return "Invalid SSH username.";
+    }
+    if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+      return "Invalid SSH port.";
+    }
+    if (privateKeyPath !== undefined) {
+      if (!privateKeyPath || privateKeyPath.startsWith("-") || /[\r\n\0]/.test(privateKeyPath)) {
+        return "Invalid SSH privateKeyPath.";
+      }
+    }
+    return null;
   }
 
   /** Parse input: either JSON config or plain command string */
@@ -66,10 +92,31 @@ export class SSHTool extends BaseTool {
           port?: number;
         };
 
-        if (!parsed.host || !parsed.command) return null;
+        if (!parsed.command) return null;
+
+        if (this.connection && !this.allowConnectionOverride) {
+          if (
+            (parsed.host && parsed.host !== this.connection.host) ||
+            (parsed.username && parsed.username !== this.connection.username) ||
+            (parsed.privateKeyPath && parsed.privateKeyPath !== this.connection.privateKeyPath) ||
+            (parsed.port !== undefined && parsed.port !== (this.connection.port ?? 22))
+          ) {
+            return null;
+          }
+          return {
+            host: this.connection.host,
+            username: this.connection.username,
+            command: parsed.command,
+            privateKeyPath: this.connection.privateKeyPath,
+            port: this.connection.port ?? 22
+          };
+        }
+
+        const host = parsed.host ?? this.connection?.host;
+        if (!host) return null;
 
         return {
-          host: parsed.host,
+          host,
           username: parsed.username ?? this.connection?.username ?? "root",
           command: parsed.command,
           privateKeyPath: parsed.privateKeyPath ?? this.connection?.privateKeyPath,
@@ -106,12 +153,19 @@ export class SSHTool extends BaseTool {
     }
 
     const { host, username, command, privateKeyPath, port } = parsed;
+    const validationError = this.validateTarget(host, username, port, privateKeyPath);
+    if (validationError) {
+      return {
+        output: `Error: ${validationError}`,
+        error: validationError
+      };
+    }
 
     // Build SSH arguments
     const sshArgs: string[] = [
-      "-o", "StrictHostKeyChecking=no",
+      "-o", `StrictHostKeyChecking=${this.strictHostKeyChecking}`,
       "-o", "BatchMode=yes",
-      "-o", `ConnectTimeout=${Math.floor(this.timeout / 1000)}`,
+      "-o", `ConnectTimeout=${Math.max(1, Math.floor(this.timeout / 1000))}`,
       "-p", String(port)
     ];
 
@@ -119,7 +173,7 @@ export class SSHTool extends BaseTool {
       sshArgs.push("-i", privateKeyPath);
     }
 
-    sshArgs.push(`${username}@${host}`, command);
+    sshArgs.push("--", `${username}@${host}`, command);
 
     try {
       const { stdout, stderr } = await execFileAsync("ssh", sshArgs, {

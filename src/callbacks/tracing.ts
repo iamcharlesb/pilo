@@ -7,6 +7,12 @@ import type {
   LLMResult
 } from "../schema/types";
 import { BaseCallbackHandler } from "./base";
+import {
+  OtlpHttpTraceExporter,
+  toOtlpTracesPayload,
+  type OtlpExportOptions,
+  type OtlpExportTracePayload
+} from "./otel";
 
 export type TraceRunKind = "llm" | "chain" | "tool";
 export type TraceRunStatus = "running" | "success" | "error";
@@ -237,6 +243,16 @@ export class TracingCallbackHandler extends BaseCallbackHandler implements Callb
       runningCount: runs.filter((run) => run.status === "running").length,
       totalTokens: runs.reduce((sum, run) => sum + run.tokenCount, 0)
     };
+  }
+
+  toOtlpPayload(options: OtlpExportOptions = {}): OtlpExportTracePayload {
+    return toOtlpTracesPayload(this.getRuns(), options);
+  }
+
+  async exportOtlp(
+    exporter: OtlpHttpTraceExporter = new OtlpHttpTraceExporter()
+  ): Promise<{ exportedSpans: number; status: number }> {
+    return exporter.export(this.getRuns());
   }
 
   printSummary(): void {

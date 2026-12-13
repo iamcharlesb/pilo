@@ -126,10 +126,10 @@ class Server:
                     read.cancel()
                     await asyncio.gather(read, return_exceptions=True)
                     await pump  # Fail visibly if the observer/scheduler fails.
-                line = read.result()
-                if not line:
-                    break
                 try:
+                    line = read.result()
+                    if not line:
+                        break
                     request = json.loads(line, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
                     if (not isinstance(request, dict) or request.get("jsonrpc") != "2.0"
                             or not isinstance(request.get("method"), str)

@@ -99,16 +99,20 @@ export class ChatAnthropic extends BaseChatModel {
           content: content.length > 0 ? content : [{ type: "text", text: "" }]
         });
       } else if (msg.role === "function" || msg.role === "tool") {
-        anthropicMessages.push({
-          role: "user",
-          content: [
-            {
-              type: "tool_result",
-              tool_use_id: msg.toolCallId,
-              content: msg.content
-            }
-          ]
-        });
+        const block = {
+          type: "tool_result",
+          tool_use_id: msg.toolCallId,
+          content: msg.content
+        };
+        const previous = anthropicMessages[anthropicMessages.length - 1];
+        if (previous && previous.role === "user" && Array.isArray(previous.content)) {
+          previous.content.push(block);
+        } else {
+          anthropicMessages.push({
+            role: "user",
+            content: [block]
+          });
+        }
       }
     }
 
@@ -335,77 +339,83 @@ export class ChatAnthropic extends BaseChatModel {
     tools: FunctionDefinition[],
     options?: ToolCallOptions
   ): Promise<Message> {
-    const { system, anthropicMessages } = this.formatMessages(messages);
+    return this.runWithCallbacks(messages, options, async () => {
+      const { system, anthropicMessages } = this.formatMessages(messages);
 
-    const body: Record<string, unknown> = {
-      model: this.modelName,
-      max_tokens: options?.maxTokens ?? this.maxTokens,
-      temperature: options?.temperature ?? this.temperature,
-      top_p: options?.topP ?? this.topP,
-      messages: anthropicMessages,
-      tools: this.formatTools(tools)
-    };
+      const body: Record<string, unknown> = {
+        model: this.modelName,
+        max_tokens: options?.maxTokens ?? this.maxTokens,
+        temperature: options?.temperature ?? this.temperature,
+        top_p: options?.topP ?? this.topP,
+        messages: anthropicMessages,
+        tools: this.formatTools(tools)
+      };
 
-    if (system) {
-      body["system"] = system;
-    }
-
-    const toolChoice = this.mapToolChoice(options?.toolChoice);
-    if (toolChoice) {
-      body["tool_choice"] = toolChoice;
-    }
-
-    if (options?.stop && options.stop.length > 0) {
-      body["stop_sequences"] = options.stop;
-    } else if (this.stop.length > 0) {
-      body["stop_sequences"] = this.stop;
-    }
-
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
-
-    let response: Response;
-    try {
-      response = await fetch(`${this.baseUrl}/v1/messages`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": this.apiKey,
-          "anthropic-version": this.anthropicVersion
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal
-      });
-    } finally {
-      clearTimeout(timeoutId);
-    }
-
-    if (!response.ok) {
-      const errorBody = await response.text();
-      throw new Error(`Anthropic tool-calling error ${response.status}: ${errorBody}`);
-    }
-
-    const data = (await response.json()) as {
-      model?: string;
-      usage?: { input_tokens?: number; output_tokens?: number };
-      content?: Array<{
-        type: string;
-        text?: string;
-        id?: string;
-        name?: string;
-        input?: unknown;
-      }>;
-    };
-
-    const parsed = this.parseAssistantMessage(data);
-    return {
-      ...parsed,
-      metadata: {
-        ...(parsed.metadata ?? {}),
-        model: data.model ?? this.modelName,
-        ...(data.usage ? { usage: data.usage } : {})
+      if (system) {
+        body["system"] = system;
       }
-    };
+
+      const toolChoice = this.mapToolChoice(options?.toolChoice);
+      if (toolChoice) {
+        body["tool_choice"] = toolChoice;
+      }
+
+      if (options?.stop && options.stop.length > 0) {
+        body["stop_sequences"] = options.stop;
+      } else if (this.stop.length > 0) {
+        body["stop_sequences"] = this.stop;
+      }
+
+      const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      options?.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      if (options?.signal?.aborted) controller.abort();
+      const timeoutId = setTimeout(() => controller.abort(), options?.timeout ?? this.timeout);
+
+      let response: Response;
+      try {
+        response = await fetch(`${this.baseUrl}/v1/messages`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": this.apiKey,
+            "anthropic-version": this.anthropicVersion
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        options?.signal?.removeEventListener("abort", onExternalAbort);
+      }
+
+      if (!response.ok) {
+        const errorBody = await response.text();
+        throw new Error(`Anthropic tool-calling error ${response.status}: ${errorBody}`);
+      }
+
+      const data = (await response.json()) as {
+        model?: string;
+        usage?: { input_tokens?: number; output_tokens?: number };
+        content?: Array<{
+          type: string;
+          text?: string;
+          id?: string;
+          name?: string;
+          input?: unknown;
+        }>;
+      };
+
+      const parsed = this.parseAssistantMessage(data);
+      return {
+        ...parsed,
+        metadata: {
+          ...(parsed.metadata ?? {}),
+          model: data.model ?? this.modelName,
+          ...(data.usage ? { usage: data.usage } : {})
+        }
+      };
+    });
   }
 
   async generateStructured<T>(

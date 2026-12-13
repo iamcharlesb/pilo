@@ -231,11 +231,13 @@ export class AgentGatewayServer {
       }
 
       if (method === "GET" && pathname === "/gateway/status") {
+        await this.gateway.authenticateAdminRequest(headers, "gateway:status");
         sendJson(response, 200, this.gateway.getStatus());
         return;
       }
 
       if (method === "GET" && pathname === "/metrics") {
+        await this.gateway.authenticateAdminRequest(headers, "gateway:metrics");
         sendJson(response, 200, this.gateway.getMetrics());
         return;
       }

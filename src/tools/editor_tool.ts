@@ -1,6 +1,7 @@
 import { BaseTool, type BaseToolConfig } from "./base";
 import type { ToolResult } from "../schema/types";
 import { readFile, writeFile, mkdir, access } from "fs/promises";
+import { existsSync, realpathSync } from "fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
@@ -50,16 +51,36 @@ export class EditorTool extends BaseTool {
 
   private resolvePath(filePath: string): string {
     const workspaceRoot = resolve(this.workspacePath);
+    const canonicalRoot = existsSync(workspaceRoot) ? realpathSync(workspaceRoot) : workspaceRoot;
     const resolved = resolve(workspaceRoot, filePath);
     const relativePath = relative(workspaceRoot, resolved);
 
-    // Security: ensure the canonical path stays inside the configured workspace.
+    // Security: ensure the lexical path stays inside the configured workspace.
     if (
       relativePath === ".." ||
       relativePath.startsWith(`..${sep}`) ||
       isAbsolute(relativePath)
     ) {
       throw new Error(`Path traversal detected: ${filePath} is outside workspace`);
+    }
+
+    // Security: resolve symlinks on the target or nearest existing ancestor to block symlink escapes.
+    let probe = resolved;
+    while (!existsSync(probe)) {
+      const parent = dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
+    if (existsSync(probe)) {
+      const canonicalProbe = realpathSync(probe);
+      const canonicalRel = relative(canonicalRoot, canonicalProbe);
+      if (
+        canonicalRel === ".." ||
+        canonicalRel.startsWith(`..${sep}`) ||
+        isAbsolute(canonicalRel)
+      ) {
+        throw new Error(`Symlink escape detected: ${filePath} resolves outside workspace`);
+      }
     }
     return resolved;
   }

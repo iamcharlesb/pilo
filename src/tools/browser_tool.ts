@@ -53,14 +53,72 @@ export class BrowserTool extends BaseTool {
       .trim();
   }
 
-  /** Check if input is a valid URL */
+  /** Check if input is a valid public HTTP(S) URL (blocks SSRF to loopback/private/metadata targets) */
   private isValidUrl(input: string): boolean {
     try {
       const url = new URL(input);
-      return url.protocol === "http:" || url.protocol === "https:";
+      if (url.protocol !== "http:" && url.protocol !== "https:") return false;
+      const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+      if (
+        !host ||
+        host === "localhost" ||
+        host.endsWith(".localhost") ||
+        host.endsWith(".local") ||
+        host.endsWith(".internal") ||
+        host === "::1" ||
+        host === "0.0.0.0" ||
+        host.startsWith("fc") ||
+        host.startsWith("fd") ||
+        host.startsWith("fe80:")
+      ) {
+        return false;
+      }
+      const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+      if (ipv4) {
+        const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+        if (
+          a === 0 ||
+          a === 10 ||
+          a === 127 ||
+          (a === 169 && b === 254) ||
+          (a === 172 && b >= 16 && b <= 31) ||
+          (a === 192 && b === 168) ||
+          (a === 100 && b >= 64 && b <= 127)
+        ) {
+          return false;
+        }
+      }
+      return true;
     } catch {
       return false;
     }
+  }
+
+  private async readBoundedText(response: Response, maxBytes: number): Promise<string> {
+    if (!response.body) {
+      const text = await response.text();
+      return text.slice(0, maxBytes);
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    let out = "";
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        out += decoder.decode(value, { stream: true });
+        if (total >= maxBytes) {
+          await reader.cancel();
+          break;
+        }
+      }
+      out += decoder.decode();
+    } finally {
+      reader.releaseLock();
+    }
+    return out;
   }
 
   async call(input: string): Promise<ToolResult> {
@@ -68,7 +126,7 @@ export class BrowserTool extends BaseTool {
 
     if (!this.isValidUrl(url)) {
       return {
-        output: `Invalid URL: "${url}". Please provide a URL starting with http:// or https://`,
+        output: `Invalid or disallowed URL: "${url}". Please provide a public URL starting with http:// or https://`,
         error: "Invalid URL"
       };
     }
@@ -83,10 +141,21 @@ export class BrowserTool extends BaseTool {
           "Accept": "text/html,application/xhtml+xml,text/plain",
           "Accept-Language": "en-US,en;q=0.9"
         },
+        redirect: "manual",
         signal: controller.signal
       });
 
-      clearTimeout(timeoutId);
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        if (!location) {
+          return { output: `Redirect from ${url} had no Location header`, error: `HTTP ${response.status}` };
+        }
+        const nextUrl = new URL(location, url).toString();
+        if (!this.isValidUrl(nextUrl)) {
+          return { output: `Blocked redirect to disallowed URL: "${nextUrl}"`, error: "Disallowed redirect" };
+        }
+        return { output: `Redirected to ${nextUrl}`, error: `HTTP ${response.status}` };
+      }
 
       if (!response.ok) {
         return {
@@ -96,15 +165,17 @@ export class BrowserTool extends BaseTool {
       }
 
       const contentType = response.headers.get("content-type") ?? "";
+      const maxReadBytes = Math.max(this.maxContentLength * 4, 512 * 1024);
       let content: string;
 
       if (contentType.includes("text/html") || contentType.includes("application/xhtml")) {
-        const html = await response.text();
+        const html = await this.readBoundedText(response, maxReadBytes);
         content = this.extractText(html);
       } else if (contentType.includes("text/")) {
-        content = await response.text();
+        content = await this.readBoundedText(response, maxReadBytes);
       } else if (contentType.includes("application/json")) {
-        const json = await response.json();
+        const rawJson = await this.readBoundedText(response, maxReadBytes);
+        const json = JSON.parse(rawJson);
         content = JSON.stringify(json, null, 2);
       } else {
         return {
@@ -129,7 +200,6 @@ export class BrowserTool extends BaseTool {
         }
       };
     } catch (err) {
-      clearTimeout(timeoutId);
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes("abort")) {
         return {
@@ -141,6 +211,8 @@ export class BrowserTool extends BaseTool {
         output: `Failed to fetch ${url}: ${message}`,
         error: message
       };
+    } finally {
+      clearTimeout(timeoutId);
     }
   }
 }

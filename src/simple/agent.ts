@@ -177,6 +177,12 @@ export class SimpleAgent {
   private auditLogger: AuditLogger;
   private requireApproval?: ApprovalRequirement;
   private monitoring: Required<SimpleMonitoringConfig>;
+  private temperature?: number;
+  private maxTokens?: number;
+  private topP?: number;
+  private stop?: string[];
+  private timeout?: number;
+  private streaming?: boolean;
 
   constructor(config: CreateAgentConfig = {}) {
     const rootDir = config.monitoring?.rootDir ?? ".fireworks-plus-plus";
@@ -193,6 +199,12 @@ export class SimpleAgent {
     this.baseUrl = config.baseUrl;
     this.organization = config.organization;
     this.anthropicVersion = config.anthropicVersion;
+    this.temperature = config.temperature;
+    this.maxTokens = config.maxTokens;
+    this.topP = config.topP;
+    this.stop = config.stop;
+    this.timeout = config.timeout;
+    this.streaming = config.streaming;
     this.callbacks = config.callbacks ?? [];
     this.verbose = config.verbose ?? false;
     this.systemPrompt = config.systemPrompt;
@@ -269,7 +281,13 @@ export class SimpleAgent {
 
     const baseConfig: BaseChatModelConfig = {
       callbacks,
-      verbose: this.verbose
+      verbose: this.verbose,
+      ...(this.temperature !== undefined ? { temperature: this.temperature } : {}),
+      ...(this.maxTokens !== undefined ? { maxTokens: this.maxTokens } : {}),
+      ...(this.topP !== undefined ? { topP: this.topP } : {}),
+      ...(this.stop !== undefined ? { stop: this.stop } : {}),
+      ...(this.timeout !== undefined ? { timeout: this.timeout } : {}),
+      ...(this.streaming !== undefined ? { streaming: this.streaming } : {})
     };
 
     switch (this.provider) {
@@ -390,7 +408,18 @@ export class SimpleAgent {
       }
     }
 
-    if (config.budgets) {
+    if (config.budgets && config.scopedBudgets?.length) {
+      const limits = Array.isArray(config.budgets) ? config.budgets : undefined;
+      const scoped = config.budgets instanceof ScopedBudgetManager
+        ? config.budgets
+        : new ScopedBudgetManager({ limits, scopedLimits: config.scopedBudgets });
+      if (config.budgets instanceof ScopedBudgetManager) {
+        for (const limit of config.scopedBudgets) {
+          scoped.setScopedLimit(limit.scope, limit.name, limit.max);
+        }
+      }
+      this.budgetManager = scoped;
+    } else if (config.budgets) {
       this.budgetManager = Array.isArray(config.budgets)
         ? new BudgetManager({ limits: config.budgets })
         : config.budgets;

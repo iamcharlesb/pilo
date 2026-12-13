@@ -43,6 +43,7 @@ export class ConversationWindowMemory extends BaseChatMemory {
   private getWindowedMessages() {
     // Each exchange = 2 messages (human + AI), so k exchanges = 2k messages
     const maxMessages = this.k * 2;
+    if (maxMessages <= 0) return [];
     return this.messages.slice(-maxMessages);
   }
 
@@ -72,7 +73,9 @@ export class ConversationWindowMemory extends BaseChatMemory {
 
     // Trim to window size
     const maxMessages = this.k * 2;
-    if (this.messages.length > maxMessages) {
+    if (maxMessages <= 0) {
+      this.messages = [];
+    } else if (this.messages.length > maxMessages) {
       this.messages = this.messages.slice(-maxMessages);
     }
   }

@@ -96,12 +96,37 @@ export class ManagementServer {
     }
 
     const url = new URL(request.url ?? "/", "http://localhost");
+    if (request.method && request.method !== "GET" && request.method !== "HEAD") {
+      sendJson(response, 405, { error: "Method not allowed" });
+      return;
+    }
     if (!(await this.authenticate(request, response))) {
       return;
     }
 
     if (url.pathname === "/health") {
       sendJson(response, 200, { ok: true });
+      return;
+    }
+
+    const knownRoutes = new Set([
+      "/api/dashboard",
+      "/api/alerts",
+      "/api/audit",
+      "/api/checkpoints",
+      "/api/workflows",
+      "/",
+      "/dashboard"
+    ]);
+    if (!knownRoutes.has(url.pathname)) {
+      sendJson(response, 404, { error: "Not found" });
+      return;
+    }
+
+    if (url.pathname === "/" || url.pathname === "/dashboard") {
+      response.statusCode = 200;
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      response.end(await this.renderDashboard());
       return;
     }
 
@@ -140,15 +165,6 @@ export class ManagementServer {
       } as unknown as JsonValue);
       return;
     }
-
-    if (url.pathname === "/" || url.pathname === "/dashboard") {
-      response.statusCode = 200;
-      response.setHeader("Content-Type", "text/html; charset=utf-8");
-      response.end(await this.renderDashboard());
-      return;
-    }
-
-    sendJson(response, 404, { error: "Not found" });
   }
 
   async start(): Promise<{ url: string; port: number }> {
@@ -158,9 +174,11 @@ export class ManagementServer {
 
     this.server = http.createServer((request, response) => {
       this.handleRequest(request, response).catch((error) => {
-        sendJson(response, 500, {
-          error: error instanceof Error ? error.message : String(error)
-        });
+        if (!response.headersSent) {
+          sendJson(response, 500, {
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
       });
     });
 

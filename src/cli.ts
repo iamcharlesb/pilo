@@ -73,6 +73,8 @@ function usage(): string {
   ].join("\n");
 }
 
+const BOOLEAN_FLAGS = new Set(["force", "json", "help", "version", "verbose"]);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -87,6 +89,11 @@ function parseArgs(argv: string[]): ParsedArgs {
     const [rawKey, inlineValue] = part.slice(2).split("=", 2);
     if (inlineValue !== undefined) {
       flags.set(rawKey, inlineValue);
+      continue;
+    }
+
+    if (BOOLEAN_FLAGS.has(rawKey)) {
+      flags.set(rawKey, true);
       continue;
     }
 
@@ -230,8 +237,8 @@ function renderConfig(provider: Provider): string {
 
 function renderEnvExample(provider: Provider): string {
   return provider === "anthropic"
-    ? "ANTHROPIC_API_KEY=your-key\n"
-    : "OPENAI_API_KEY=your-key\n";
+    ? "ANTHROPIC_API_KEY=your-key\nANTHROPIC_MODEL=claude-3-7-sonnet-latest\n"
+    : "OPENAI_API_KEY=your-key\nOPENAI_MODEL=gpt-4o-mini\n";
 }
 
 function renderGitignore(): string {
@@ -241,6 +248,7 @@ function renderGitignore(): string {
 function renderAgentTemplate(provider: Provider): string {
   const modelClass = provider === "anthropic" ? "ChatAnthropic" : "ChatOpenAI";
   const envName = provider === "anthropic" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY";
+  const modelEnvName = provider === "anthropic" ? "ANTHROPIC_MODEL" : "OPENAI_MODEL";
 
   return `import {
   BudgetManager,
@@ -265,6 +273,7 @@ async function main(): Promise<void> {
 
   const llm = new ${modelClass}({
     apiKey: process.env.${envName},
+    model: process.env.${modelEnvName},
     callbacks: [
       tracing,
       costing,

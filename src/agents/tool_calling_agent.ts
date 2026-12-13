@@ -44,6 +44,25 @@ export class ToolCallingAgent {
     return [...this.tools];
   }
 
+  /**
+   * Return a copy of this agent with additional tools appended (deduplicated by name).
+   */
+  withExtraTools(extraTools: BaseTool[]): ToolCallingAgent {
+    const existing = new Set(this.tools.map((tool) => tool.name));
+    const merged = [...this.tools];
+    for (const tool of extraTools) {
+      if (!existing.has(tool.name)) {
+        merged.push(tool);
+        existing.add(tool.name);
+      }
+    }
+    return new ToolCallingAgent(this.llm, merged, {
+      memory: this.memory,
+      systemPrompt: this.systemPrompt,
+      toolChoice: this.toolChoice
+    });
+  }
+
   async buildInitialMessages(inputs: ChainValues): Promise<Message[]> {
     const messages: Message[] = [];
 
